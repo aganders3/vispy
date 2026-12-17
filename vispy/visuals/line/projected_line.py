@@ -69,8 +69,8 @@ _FAN = [
 
 # One instance per window of four consecutive points (prev, a, b, next),
 # which draws the segment a -> b. The points are views of the point buffer
-# at offsets 0-3, and the colors views of the color buffer at offsets 1 and
-# 2 (or uniforms).
+# at offsets 0-3, and the colors and half widths views of their buffers at
+# offsets 1 and 2 (or uniforms).
 _INSTANCED_HOOKS = dict(
     vertex_slot="float vertex_slot() { return $slot; }",
     segment_flags="float segment_flags() { return $flags; }",
@@ -91,6 +91,11 @@ vec3 vertex_point(float slot, float k) {
     vertex_color="""
 vec2 vertex_color(float slot) {
     return slot > 1.5 ? $color_b : $color_a;
+}
+""",
+    vertex_half_width="""
+float vertex_half_width(float slot) {
+    return slot > 1.5 ? $half_width_b : $half_width_a;
 }
 """,
 )
@@ -121,13 +126,18 @@ vec2 vertex_color(float slot) {
     return vec2($rgb, floor($info / 1024.0));
 }
 """,
+    vertex_half_width="""
+float vertex_half_width(float slot) {
+    return $half_width;
+}
+""",
 )
 
 _HOOKS = {'instanced': _INSTANCED_HOOKS, 'vertices': _VERTICES_HOOKS}
 
 _VERTEX_SHADER = """
-// half the line width: in px, or in scene units if u_scaling
-uniform float u_half_width;
+// half the line width is $vertex_half_width(slot): in px, or in scene units
+// if u_scaling
 uniform bool u_scaling;
 // limits of the line width in px (negative: no limit)
 uniform vec2 u_width_limits;
@@ -168,9 +178,9 @@ vec4 clip_near(vec4 p, vec4 q) {
     return mix(p, q, t);
 }
 
-// Half the line width in px at a point in document coordinates.
-float half_width_px(vec4 doc) {
-    float hw = u_half_width;
+// Half the line width in px at a point in document coordinates, given the
+// half width in px or scene units.
+float half_width_px(vec4 doc, float hw) {
     if (u_scaling) {
         // Scene units per px at the point's depth: map a step
         // of 100 px along the screen's x axis back to the scene.
@@ -267,7 +277,9 @@ void main() {
     prev = clip_near(prev, curr);
     next = clip_near(next, curr);
     curr = curr_c;
-    float hw = half_width_px(curr);
+    // (the vertex's own point: a join's fan is at b, shared by both of its
+    // segments, so they agree on the width there)
+    float hw = half_width_px(curr, $vertex_half_width(slot));
 
     // Screen positions in document (logical pixel) coordinates
     vec2 s_curr = curr.xy / curr.w;
@@ -515,9 +527,13 @@ class ProjectedLineVisual(Visual):
     color : Color, tuple, or array
         The color to use when drawing the line. If an array is given, it
         must be of shape (N, 4) and provide one rgba color per vertex.
-    width : float
+    width : float or array
         The width of the line: in (logical) pixels, or in scene units
-        depending on `scaling`.
+        depending on `scaling`. If an array is given, it must be of shape
+        (N,) and provide one width per vertex. The width changes linearly
+        along segments between vertices of different widths. Per-vertex
+        widths take 4 more bytes of GPU memory per vertex (instanced) or
+        per drawn vertex (vertices).
     connect : str or array
         Determines which vertices are connected by lines.
 
@@ -588,9 +604,12 @@ class ProjectedLineVisual(Visual):
         self._info_vbo = gloo.VertexBuffer()
         # per-point colors only. instanced: (rgb, alpha); vertices: rgb
         self._color_vbo = gloo.VertexBuffer()
+        # per-point half widths only
+        self._width_vbo = gloo.VertexBuffer()
         self._slot_vbo = gloo.VertexBuffer()
 
         self._pos = None
+        self._width = 1.0
         self._bounds = None
         # the layout of the segments, from _bake
         self._baked = None
@@ -643,8 +662,21 @@ class ProjectedLineVisual(Visual):
             self._opaque = bool(np.all(self._color[:, 3] >= 1.0))
             self._need_upload = True
         if width is not None:
-            self._width = float(width)
-            self.shared_program['u_half_width'] = self._width / 2.0
+            if np.ndim(width) == 0:
+                width = float(width)
+                # only the uniforms change if the width already was one
+                if not self._need_upload and np.ndim(self._width) == 0:
+                    self._bind_half_width(width / 2.0)
+                    self._width = width
+                    self.update()
+                    return
+            else:
+                width = np.asarray(width, dtype=np.float32)
+                if width.ndim != 1:
+                    raise ValueError('width must be a scalar or have shape '
+                                     '(N,), got %r' % (width.shape,))
+            self._width = width
+            self._need_upload = True
         self.update()
 
     @property
@@ -659,7 +691,10 @@ class ProjectedLineVisual(Visual):
 
     @property
     def width(self):
-        """The width of the line, in pixels or scene units (see scaling)."""
+        """The width of the line, in pixels or scene units (see scaling).
+
+        A float, or an (N,) array with one width per vertex.
+        """
         return self._width
 
     @width.setter
@@ -860,12 +895,19 @@ class ProjectedLineVisual(Visual):
                              'vertices %d' % (len(color), len(self._pos)))
         # Colors packed as (rgb, alpha) with 8 bits per channel, which floats
         # hold exactly. (np.take is faster than fancy indexing.)
+        width = self._width
+        per_point_width = np.ndim(width) > 0
+        if per_point_width and len(width) != len(self._pos):
+            raise ValueError('Width length %d does not match number of '
+                             'vertices %d' % (len(width), len(self._pos)))
         rgba = np.round(np.clip(color, 0, 1) * 255).astype(np.int32)
         packed = np.column_stack([rgba[:, :3] @ [65536, 256, 1],
                                   rgba[:, 3]]).astype(np.float32)
         per_point = len(color) > 1
         if per_point:
             packed = np.take(packed, pts, axis=0)
+        if per_point_width:
+            half_width = np.take(width, pts) / 2.0
 
         def bind(name, value):
             self._vars[name].value = value
@@ -888,6 +930,12 @@ class ProjectedLineVisual(Visual):
             else:
                 for name in ('color_a', 'color_b'):
                     bind(name, tuple(float(v) for v in packed[0]))
+            if per_point_width:
+                self._width_vbo.set_data(half_width)
+                attrs['half_width_a'] = self._width_vbo[1:n + 1]
+                attrs['half_width_b'] = self._width_vbo[2:n + 2]
+            else:
+                self._bind_half_width(width / 2.0)
             for name, buf in attrs.items():
                 buf.divisor = 1  # one per instance
                 bind(name, buf)
@@ -919,9 +967,21 @@ class ProjectedLineVisual(Visual):
                 bind('rgb', self._color_vbo)
             else:
                 bind('rgb', float(packed[0, 0]))
+            if per_point_width:
+                self._width_vbo.set_data(spread(half_width, 1, n).ravel())
+                bind('half_width', self._width_vbo)
+            else:
+                self._bind_half_width(width / 2.0)
             windows = np.nonzero(flags >= 0)[0].astype(np.uint32)
             self._index_buffer.set_data(
                 (windows[:, None] * n_slots + template).ravel())
+
+    def _bind_half_width(self, half_width):
+        """Use the same half width for every vertex."""
+        names = (('half_width_a', 'half_width_b')
+                 if self._method == 'instanced' else ('half_width',))
+        for name in names:
+            self._vars[name].value = half_width
 
     def _prepare_transforms(self, view):
         vert = view.view_program.vert
@@ -933,7 +993,8 @@ class ProjectedLineVisual(Visual):
         vert['doc_to_scene'] = view.get_transform('document', 'scene')
 
     def _prepare_draw(self, view):
-        if self._pos is None or len(self._pos) < 2 or self._width <= 0:
+        if (self._pos is None or len(self._pos) < 2 or
+                np.all(np.asarray(self._width) <= 0)):
             return False
 
         if self._need_bake:

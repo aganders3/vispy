@@ -53,6 +53,73 @@ def test_width_and_caps(rendering_method, caps, extension):
         assert abs(mask[int(y * s)].sum() / s - (60 + 2 * extension)) <= 1.5
 
 
+def _column_widths(mask, s, x, y_ranges):
+    """Width (in logical px) of the line in column x within each y range."""
+    col = mask[:, int(x * s)]
+    return [col[int(y0 * s):int(y1 * s)].sum() / s for y0, y1 in y_ranges]
+
+
+@requires_application()
+def test_per_point_width(rendering_method):
+    # two separate segments (e.g. the outlines of two shapes) with their own
+    # widths, given per point
+    pos = np.array([[20, 30], [80, 30], [20, 70], [80, 70]], np.float32)
+    c, line = _line_canvas(pos, color='white', width=[4, 4, 12, 12],
+                           connect='segments')
+    # image rows around the segments at y = 30 and y = 70 (y is up)
+    halves = [(50, 90), (10, 50)]
+    with c:
+        mask, s = _render(c)
+        np.testing.assert_allclose(_column_widths(mask, s, 50, halves),
+                                   [4, 12], atol=1.5)
+        # back to a single width
+        line.width = 6
+        assert line.width == 6
+        mask, s = _render(c)
+        np.testing.assert_allclose(_column_widths(mask, s, 50, halves),
+                                   [6, 6], atol=1.5)
+        # and per point again
+        line.set_data(width=np.array([12, 12, 4, 4]))
+        mask, s = _render(c)
+        np.testing.assert_allclose(_column_widths(mask, s, 50, halves),
+                                   [12, 4], atol=1.5)
+
+
+@requires_application()
+def test_per_point_width_taper(rendering_method):
+    # the width changes linearly along a segment
+    pos = np.array([[10, 50], [90, 50]], np.float32)
+    c, _ = _line_canvas(pos, color='white', width=[2, 18])
+    with c:
+        mask, s = _render(c)
+    for x in (20, 50, 80):
+        expected = 2 + 16 * (x - 10) / 80
+        assert abs(_column_widths(mask, s, x, [(0, 100)])[0] - expected) <= 1.5
+
+
+@requires_application()
+@pytest.mark.parametrize('join', ['miter', 'round', 'bevel'])
+def test_per_point_width_closed_loop(rendering_method, join):
+    # a closed square drawn with one per-point width all around (as for a
+    # shape outline) looks the same as with the scalar width
+    pos = np.array([[25, 25], [75, 25], [75, 75], [25, 75], [25, 25]],
+                   np.float32)
+    images = []
+    for width in (8, np.full(len(pos), 8)):
+        c, _ = _line_canvas(pos, color='white', width=width, join=join)
+        with c:
+            images.append(c.render())
+    assert np.abs(images[0].astype(int) - images[1]).max() <= 1
+
+
+def test_per_point_width_validation():
+    with pytest.raises(ValueError):
+        ProjectedLineVisual(pos=HOOK, width=np.ones((len(HOOK), 2)))
+    line = ProjectedLineVisual(pos=HOOK, width=np.ones(len(HOOK) + 1))
+    with pytest.raises(ValueError):
+        line._upload(*line._bake())
+
+
 @requires_application()
 def test_width_with_perspective_and_scaling(rendering_method):
     # a line receding into the distance keeps its width in pixels...
